@@ -3669,11 +3669,49 @@ const SYNC_FILE = 'buyingagent_data.json';
 const SYNC_DESC = 'BuyingAgent Sync — do not delete';
 const SYNC_POLL_MS = 15000;   // background poll interval while the tab is visible
 let _syncTimer = null, _syncing = false, _localDirty = false;
+// Every GitHub Pages site of this account shares one origin, hence one localStorage, so the keys
+// carry the app name. The bare sync_* keys are the old shared ones: read once, never written.
+const SYNC_KEYS = {
+  pat: 'buyingagent_sync_pat',
+  gist: 'buyingagent_sync_gist_id',
+  base: 'buyingagent_sync_base',
+  last: 'buyingagent_sync_last',
+  migrated: 'buyingagent_sync_migrated',
+};
 
-function syncPat()    { return localStorage.getItem('sync_pat') || ''; }
-function syncGistId() { return localStorage.getItem('sync_gist_id') || ''; }
+function syncPat()    { return localStorage.getItem(SYNC_KEYS.pat) || ''; }
+function syncGistId() { return localStorage.getItem(SYNC_KEYS.gist) || ''; }
 function syncOn()     { return !!(syncPat() && syncGistId()); }
 function ghHead()     { return { 'Authorization': 'Bearer ' + syncPat(), 'Accept': 'application/vnd.github+json' }; }
+
+// One-time move off the shared keys. They are only adopted when they point at this app's own gist;
+// if another app had overwritten them, sync stays off until it is enabled again on this device.
+async function migrateSharedSync() {
+  const oldPat = localStorage.getItem('sync_pat');
+  if (!oldPat || syncPat() || localStorage.getItem(SYNC_KEYS.migrated)) return;
+  const id = localStorage.getItem('sync_gist_id') || '';
+  const base = localStorage.getItem('sync_base') || '';
+  const last = localStorage.getItem('last_sync_time') || '';
+  let mine = false;
+  if (id) {
+    const r = await fetch('https://api.github.com/gists/' + id, { headers: { 'Authorization': 'Bearer ' + oldPat, 'Accept': 'application/vnd.github+json' } });
+    if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);   // retried on the next load
+    if (r.ok) {
+      const g = await r.json();
+      mine = g.description === SYNC_DESC && !!(g.files && g.files[SYNC_FILE]);
+    }
+  }
+  if (syncPat()) return;   // enabled by hand in the meantime
+  if (mine) {
+    localStorage.setItem(SYNC_KEYS.gist, id);
+    localStorage.setItem(SYNC_KEYS.base, base);
+    localStorage.setItem(SYNC_KEYS.last, last);
+    localStorage.setItem(SYNC_KEYS.pat, oldPat);
+  } else {
+    toast('這台的雲端同步需要重新啟用一次');
+  }
+  localStorage.setItem(SYNC_KEYS.migrated, '1');
+}
 
 async function ghUser() {
   const r = await fetch('https://api.github.com/user', { headers: ghHead() });
@@ -3688,7 +3726,7 @@ async function findOrCreateGist() {
     if (!r.ok) throw new Error('讀取 Gist 清單失敗（' + r.status + '）');
     const list = await r.json();
     if (!list.length) break;
-    const hit = list.find(g => (g.files && g.files[SYNC_FILE]) || g.description === SYNC_DESC);
+    const hit = list.find(g => g.description === SYNC_DESC) || list.find(g => g.files && g.files[SYNC_FILE]);
     if (hit) return hit.id;
   }
   const body = { description: SYNC_DESC, public: false, files: { [SYNC_FILE]: { content: JSON.stringify(gatherBackupData(), null, 2) } } };
@@ -3726,7 +3764,7 @@ async function syncPull(opts) {
   try {
     const remote = await fetchRemote();
     if (!remote) { if (!quiet) toast('☁️ 雲端尚無資料'); return; }
-    if (remote._exportedAt && remote._exportedAt === localStorage.getItem('sync_base')) {
+    if (remote._exportedAt && remote._exportedAt === localStorage.getItem(SYNC_KEYS.base)) {
       if (!quiet) toast('☁️ 已是最新');
       return;
     }
@@ -3734,8 +3772,8 @@ async function syncPull(opts) {
     // interrupt active editing — skip this round and let a later poll catch it.
     if (opts.background && (_localDirty || _syncing || isBusyEditing())) return;
     if (!applyBackupData(remote)) { if (!quiet) toast('⚠️ 雲端資料格式不符'); return; }
-    localStorage.setItem('sync_base', remote._exportedAt || '');
-    localStorage.setItem('last_sync_time', new Date().toISOString());
+    localStorage.setItem(SYNC_KEYS.base, remote._exportedAt || '');
+    localStorage.setItem(SYNC_KEYS.last, new Date().toISOString());
     toast('☁️ 已從雲端更新，重新載入…');
     setTimeout(() => location.reload(), opts.background ? 600 : 900);
   } catch (e) {
@@ -3751,7 +3789,7 @@ async function syncPush(opts) {
     // Conflict guard: never silently overwrite a cloud copy that moved past our last sync.
     if (!opts.force) {
       const remote = await fetchRemote();
-      const base = localStorage.getItem('sync_base') || '';
+      const base = localStorage.getItem(SYNC_KEYS.base) || '';
       if (remote && remote._exportedAt && remote._exportedAt !== base) {
         if (opts.auto) { toast('☁️ 雲端有較新資料，請先「從雲端拉取」'); return; }
         if (!confirm('雲端有較新的資料，繼續上傳會覆蓋雲端版本。\n\n確定要覆蓋嗎？（建議改按「從雲端拉取」）')) return;
@@ -3761,8 +3799,8 @@ async function syncPush(opts) {
     const body = { files: { [SYNC_FILE]: { content: JSON.stringify(data, null, 2) } } };
     const r = await fetch('https://api.github.com/gists/' + syncGistId(), { method: 'PATCH', headers: ghHead(), body: JSON.stringify(body) });
     if (!r.ok) throw new Error('上傳失敗（' + r.status + '）');
-    localStorage.setItem('sync_base', data._exportedAt);
-    localStorage.setItem('last_sync_time', new Date().toISOString());
+    localStorage.setItem(SYNC_KEYS.base, data._exportedAt);
+    localStorage.setItem(SYNC_KEYS.last, new Date().toISOString());
     _localDirty = false;
     renderSyncStatus();
     if (!opts.auto) toast('☁️ 已上傳至雲端');
@@ -3782,16 +3820,16 @@ function scheduleSyncPush() {
 }
 
 async function setupSync() {
-  const pat = prompt('貼上 GitHub Personal Access Token（需勾選 gist 權限）：\n\nToken 只存在本機瀏覽器，不會寫入程式碼或上傳。');
+  const pat = prompt('貼上 GitHub Personal Access Token（需勾選 gist 權限）：\n\nToken 只存在本機瀏覽器，不會寫入程式碼或上傳。', localStorage.getItem('sync_pat') || '');
   if (!pat || !pat.trim()) return;
-  localStorage.setItem('sync_pat', pat.trim());
+  localStorage.setItem(SYNC_KEYS.pat, pat.trim());
   toast('☁️ 驗證中…');
   try {
     await ghUser();
-    localStorage.setItem('sync_gist_id', await findOrCreateGist());
+    localStorage.setItem(SYNC_KEYS.gist, await findOrCreateGist());
     const remote = await fetchRemote();
     const remoteEmpty = !remote || !remote.rounds_meta;
-    if (!remoteEmpty && remote._exportedAt !== localStorage.getItem('sync_base')) {
+    if (!remoteEmpty && remote._exportedAt !== localStorage.getItem(SYNC_KEYS.base)) {
       if (confirm('雲端已有資料。\n\n「確定」＝用雲端覆蓋這台裝置\n「取消」＝用這台裝置覆蓋雲端')) {
         await syncPull({ silent: true }); return;
       }
@@ -3802,8 +3840,8 @@ async function setupSync() {
     renderSyncStatus();
     toast('☁️ 雲端同步已啟用');
   } catch (e) {
-    localStorage.removeItem('sync_pat');
-    localStorage.removeItem('sync_gist_id');
+    localStorage.removeItem(SYNC_KEYS.pat);
+    localStorage.removeItem(SYNC_KEYS.gist);
     renderSyncStatus();
     toast('⚠️ ' + (e.message || '設定失敗'));
   }
@@ -3811,9 +3849,10 @@ async function setupSync() {
 
 function disableSync() {
   if (!confirm('停用雲端同步？\n本機資料保留、雲端 Gist 也不會被刪除，只是這台裝置不再自動同步。')) return;
-  localStorage.removeItem('sync_pat');
-  localStorage.removeItem('sync_gist_id');
-  localStorage.removeItem('sync_base');
+  localStorage.removeItem(SYNC_KEYS.pat);
+  localStorage.removeItem(SYNC_KEYS.gist);
+  localStorage.removeItem(SYNC_KEYS.base);
+  localStorage.setItem(SYNC_KEYS.migrated, '1');
   renderSyncStatus();
   toast('已停用雲端同步');
 }
@@ -3827,7 +3866,7 @@ function renderSyncStatus() {
       '<button class="btn btn-primary" onclick="setupSync()">啟用雲端同步</button>';
     return;
   }
-  const raw = localStorage.getItem('last_sync_time');
+  const raw = localStorage.getItem(SYNC_KEYS.last);
   const timeStr = raw ? new Date(raw).toLocaleString('zh-TW', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' }) : '—';
   box.innerHTML =
     '<div class="backup-note" style="margin-bottom:12px">☁️ 已啟用　｜　上次同步：' + timeStr + '<br>資料變更後會自動上傳，開啟頁面時自動拉取最新。</div>' +
@@ -3850,7 +3889,10 @@ renderAll();
 renderRoundSwitcher();
 renderBackupStatus();
 renderSyncStatus();
-if (syncOn()) syncPull({ silent: true });   // pull newest on load
+migrateSharedSync().catch(() => {}).then(() => {
+  renderSyncStatus();
+  if (syncOn()) syncPull({ silent: true });   // pull newest on load
+});
 // Live catch-up: pull the instant you return to this device, plus a light poll while visible.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') syncPull({ background: true });
